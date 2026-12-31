@@ -272,14 +272,16 @@ pub fn build_signed_tx(seed_hex: &str, utxos: &[Utxo], tip_height: u64,
     if change > 0 {
         outputs.push(TxOut { address: sender, amount: change });
     }
-    let mut inputs: Vec<TxIn> = selected.iter().map(|u| TxIn {
+    let inputs: Vec<TxIn> = selected.iter().map(|u| TxIn {
         prev_txid: u.txid.clone(), prev_index: u.index, signature: String::new(),
     }).collect();
     let mut tx = Tx { version: 1, inputs, outputs, locktime: 0 };
     let sighash = tx_sighash(&tx);
     let key = SigningKey::from_bytes(&seed);
     let sig = hex::encode(key.sign(sighash.as_bytes()).to_bytes());
-    tx.inputs = inputs.drain(..).map(|mut i| { i.signature = sig.clone(); i }).collect();
+    for input in &mut tx.inputs {
+        input.signature = sig.clone();
+    }
     Ok((tx, change))
 }
 
@@ -353,7 +355,12 @@ pub fn send_console(rpc: &str, seed_hex: &str, to: &str, amount_text: &str) -> R
     let status = fetch_status(rpc)?;
     let list = fetch_utxos(rpc, &address)?;
     let (tx, _change) = build_signed_tx(seed_hex, &list.utxos, status.height, to, amount, DEFAULT_FEE)?;
-    submit_tx(rpc, &tx)
+    let expected_id = txid(&tx);
+    let submitted_id = submit_tx(rpc, &tx)?;
+    if submitted_id != expected_id {
+        return Err("node returned a different txid than the locally signed transaction".to_string());
+    }
+    Ok(submitted_id)
 }
 
 #[cfg(test)]
@@ -375,5 +382,33 @@ mod tests {
         let addr = address_from_seed(&seed).unwrap();
         assert_eq!(addr, "console179b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad04966484cf01d1");
         assert!(valid_address(&addr));
+    }
+
+    #[test]
+    fn build_tx_signs_and_adds_change() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let seed = hex::encode((1u8..=32u8).collect::<Vec<u8>>());
+        let sender = address_from_seed(&seed).unwrap();
+        let to_seed = hex::encode((33u8..=64u8).collect::<Vec<u8>>());
+        let to = address_from_seed(&to_seed).unwrap();
+        let utxos = vec![Utxo {
+            txid: sha256_hex(b"prev"), index: 0, address: sender, amount: 2 * COIN,
+            height: 1, coinbase: false,
+        }];
+        let (tx, change) = build_signed_tx(&seed, &utxos, 100, &to, COIN, DEFAULT_FEE).unwrap();
+        assert_eq!(tx.outputs.len(), 2);
+        assert_eq!(change, COIN - DEFAULT_FEE);
+        assert_eq!(tx.outputs[0].address, to);
+        assert_eq!(tx.outputs[0].amount, COIN);
+        assert_eq!(tx.inputs[0].signature.len(), 128);
+        let raw_pk = hex::decode(pubkey_hex_from_seed(&seed).unwrap()).unwrap();
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(&raw_pk);
+        let vk = VerifyingKey::from_bytes(&pk).unwrap();
+        let sig_bytes = hex::decode(&tx.inputs[0].signature).unwrap();
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        let expected_tx = Tx { inputs: tx.inputs.iter().map(|i| TxIn { signature: String::new(), ..i.clone() }).collect(), ..tx.clone() };
+        assert!(vk.verify(tx_sighash(&expected_tx).as_bytes(), &sig).is_ok());
+        assert_eq!(txid(&expected_tx), txid(&tx));
     }
 }

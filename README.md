@@ -15,7 +15,7 @@ It stores an Ed25519 seed locally, derives a `console1…` address, shows confir
 
 ## Build & run
 
-Rune and anomaly-rune-ui are pinned to git revisions in `Cargo.toml`. Requires Rust (edition 2024) and the native build tools Rune needs on your platform (see the Rune README).
+Rune and anomaly-rune-ui are pinned to git revisions in `Cargo.toml`/`Cargo.lock`. Requires Rust (edition 2024) and the native build tools Rune needs on your platform (see the Rune README). Verified with Rust 1.101: `cargo test` (4 tests) and `cargo build --release`.
 
 ```sh
 cargo build --release
@@ -23,6 +23,8 @@ cargo build --release
 ```
 
 By default it talks to `http://127.0.0.1:18081` (change the **Node RPC URL** field for a remote node).
+
+![CONSOLE Wallet](docs/wallet.png)
 
 ## Wallet file
 
@@ -52,6 +54,8 @@ out <address>:<amount_atomic>
 src/main.rs      Rune application: state, background RPC threads, views
 src/wallet.rs    keys, addresses, amounts, tx build/sign, HTTP RPC, wallet file
 Cargo.toml       pinned Rune + anomaly-rune-ui revisions
+Cargo.lock       locked dependency graph
+docs/wallet.png  headless Rune render of the wallet
 ```
 
 ## Notes
