@@ -101,10 +101,31 @@ pub fn default_wallet_path() -> String {
     match std::env::var("CONSOLE_WALLET_FILE") {
         Ok(p) if !p.trim().is_empty() => p,
         _ => {
+            if let Some(dirs) = rune::dirs::AppDirs::new("consolewallet") {
+                return dirs.config().join("seed").display().to_string();
+            }
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
             format!("{home}/.config/consolewallet/seed")
         }
     }
+}
+
+/// Persist a seed atomically with owner-only permissions on Unix.
+pub fn save_wallet_file(path: &str, seed_hex: &str) -> Result<(), String> {
+    parse_seed(seed_hex)?;
+    let p = std::path::Path::new(path);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create wallet dir: {e}"))?;
+    }
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, format!("{}\n", seed_hex.trim())).map_err(|e| format!("cannot write {path}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, p).map_err(|e| format!("cannot save {path}: {e}"))?;
+    Ok(())
 }
 
 /// Load a 0600 seed file, or create a new wallet there on first launch.
@@ -116,16 +137,8 @@ pub fn load_or_create_wallet_file(path: &str) -> Result<String, String> {
         parse_seed(&seed)?;
         return Ok(seed);
     }
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create wallet dir: {e}"))?;
-    }
     let seed = generate_seed_hex();
-    std::fs::write(p, format!("{seed}\n")).map_err(|e| format!("cannot write {path}: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
-    }
+    save_wallet_file(path, &seed)?;
     Ok(seed)
 }
 
@@ -382,6 +395,26 @@ mod tests {
         assert_eq!(parse_amount("12.345").unwrap(), 1_234_500_000);
         assert!(parse_amount("1.123456789").is_err());
         assert_eq!(format_amount(1_234_500_000), "12.345");
+    }
+
+    #[test]
+    fn wallet_file_roundtrip_and_overwrite() {
+        let dir = std::env::temp_dir().join(format!("consolewallet-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("seed");
+        let path_s = path.display().to_string();
+        let seed = hex::encode((7u8..=38u8).collect::<Vec<u8>>());
+        save_wallet_file(&path_s, &seed).unwrap();
+        assert_eq!(load_or_create_wallet_file(&path_s).unwrap(), seed);
+        let seed2 = hex::encode((9u8..=40u8).collect::<Vec<u8>>());
+        save_wallet_file(&path_s, &seed2).unwrap();
+        assert_eq!(load_or_create_wallet_file(&path_s).unwrap(), seed2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
