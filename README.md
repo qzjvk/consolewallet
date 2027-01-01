@@ -10,19 +10,20 @@ It stores an Ed25519 seed locally, derives a `console1…` address, shows confir
 - **`console1…` addresses**: Ed25519 public key + 8-hex SHA-256 checksum; validated locally and by the node.
 - **Balance**: confirmed / spendable (coinbase outputs unlock after 10 blocks) / pending mempool balance, chain height, total supply, peer count.
 - **Send CONSOLE**: choose recipient and amount, select spendable UTXOs, create change output, sign canonical tx body with Ed25519, submit to `/v1/tx`.
-- **Mine to this wallet**: the address is directly usable with `consoleminer -o <node>:3333 -u <address>`; block rewards and fees land in this wallet and become spendable after maturity.
-- **Native Rune + Anomaly UI**: `SettingsShell`, `SettingsSection`/`SettingsRow`, `TextInput`, `Button`, `Callout` with the Anomaly OpenCode theme.
+- **Mine to this wallet**: the address is directly usable with `consoleminer -o wss://console.qzjvk.link -u <address>` (or browser mining at https://miner.qzjvk.link); block rewards and fees land in this wallet and become spendable after maturity.
+- **Native Rune + Anomaly UI**: `SettingsSection`/`SettingsRow`, `TextInput`, `Button`, `Callout` with the Anomaly OpenCode theme, in a clean single-column borderless window with no sidebar and no title bar.
+- **HTTPS by default**: talks to the public node at `https://console.qzjvk.link` using rustls, with `http://` still supported for local/custom nodes.
 
 ## Build & run
 
-Rune and anomaly-rune-ui are pinned to git revisions in `Cargo.toml`/`Cargo.lock`. Requires Rust (edition 2024) and the native build tools Rune needs on your platform (see the Rune README). Verified with Rust 1.101: `cargo test` (4 tests) and `cargo build --release`.
+Rune and anomaly-rune-ui are pinned to git revisions in `Cargo.toml`/`Cargo.lock`. Requires Rust (edition 2024) and the native build tools Rune needs on your platform (see the Rune README). Verified with Rust 1.101: `cargo test` (5 tests), `cargo test -- --ignored` (live HTTPS RPC check), and `cargo build --release` (stripped/LTO release binary, ~28 MB). Headless snapshots need the optional tooling feature: `cargo build --release --features tooling`.
 
 ```sh
 cargo build --release
 ./target/release/consolewallet
 ```
 
-By default it talks to `http://127.0.0.1:18081` (change the **Node RPC URL** field for a remote node).
+By default it talks to the public CONSOLE node at `https://console.qzjvk.link` (override with `CONSOLE_RPC_URL` or edit the **Node RPC URL** field for a local/custom node such as `http://127.0.0.1:18081`).
 
 ![CONSOLE Wallet](docs/wallet.png)
 
@@ -60,6 +61,7 @@ docs/wallet.png  headless Rune render of the wallet
 
 ## Notes
 
-- `http://` node URLs are supported directly; expose a node behind TLS/reverse proxy if you need remote access.
+- Both `https://` and `http://` node URLs are supported. The public endpoint is `https://console.qzjvk.link`; a local node is `http://127.0.0.1:18081`.
+- To appear on the Discord `.lb` leaderboard, run `.link <your console1... address>` in Discord; use `.unlink` to remove it.
 - The wallet does not store a transaction history; use the node's `/v1/tx/{txid}` after sending or query balances.
 - This is an alpha UI kit; pin the same Rune revision as `Cargo.toml` when updating.

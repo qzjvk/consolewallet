@@ -5,8 +5,6 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::time::Duration;
 
 pub const COIN: u64 = 100_000_000;
@@ -287,27 +285,37 @@ pub fn build_signed_tx(seed_hex: &str, utxos: &[Utxo], tip_height: u64,
 
 fn http_request(base: &str, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
     let base = base.trim().trim_end_matches('/');
-    let rest = base.strip_prefix("http://").ok_or("node URL must start with http://")?;
-    let (host, port) = match rest.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "invalid node port".to_string())?),
-        None => (rest, 80u16),
-    };
-    let mut stream = TcpStream::connect((host, port)).map_err(|e| format!("cannot connect to node: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(15))).ok();
-    let payload = body.unwrap_or("");
-    let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
-    stream.write_all(req.as_bytes()).map_err(|e| format!("request write failed: {e}"))?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| format!("response read failed: {e}"))?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, resp_body) = text.split_once("\r\n\r\n").ok_or("malformed HTTP response")?;
-    let status: u16 = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok()).unwrap_or(0);
-    if !(200..300).contains(&status) {
-        let msg = serde_json::from_str::<ErrorBody>(resp_body).map(|e| e.error).unwrap_or_else(|_| resp_body.trim().to_string());
-        return Err(format!("node HTTP {status}: {msg}"));
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err("node URL must start with http:// or https://".to_string());
     }
-    Ok(resp_body.to_string())
+    let url = format!("{base}{path}");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(20))
+        .timeout_write(Duration::from_secs(20))
+        .build();
+    let req = agent.request(method, &url).set("Content-Type", "application/json");
+    let result = match body {
+        Some(payload) => req.send_string(payload),
+        None => req.call(),
+    };
+    match result {
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.into_string().map_err(|e| format!("response read failed: {e}"))?;
+            if !(200..300).contains(&status) {
+                let msg = serde_json::from_str::<ErrorBody>(&text).map(|e| e.error).unwrap_or_else(|_| text.trim().to_string());
+                return Err(format!("node HTTP {status}: {msg}"));
+            }
+            Ok(text)
+        }
+        Err(ureq::Error::Status(status, resp)) => {
+            let text = resp.into_string().unwrap_or_default();
+            let msg = serde_json::from_str::<ErrorBody>(&text).map(|e| e.error).unwrap_or_else(|_| text.trim().to_string());
+            Err(format!("node HTTP {status}: {msg}"))
+        }
+        Err(ureq::Error::Transport(err)) => Err(format!("cannot reach node: {err}")),
+    }
 }
 
 pub fn fetch_status(rpc: &str) -> Result<Status, String> {
@@ -410,5 +418,18 @@ mod tests {
         let expected_tx = Tx { inputs: tx.inputs.iter().map(|i| TxIn { signature: String::new(), ..i.clone() }).collect(), ..tx.clone() };
         assert!(vk.verify(tx_sighash(&expected_tx).as_bytes(), &sig).is_ok());
         assert_eq!(txid(&expected_tx), txid(&tx));
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    #[test]
+    #[ignore]
+    fn public_node_status_over_https() {
+        let st = super::fetch_status("https://console.qzjvk.link").expect("public https node");
+        assert!(st.ok);
+        assert!(st.height > 0);
+        let bal = super::fetch_balance("https://console.qzjvk.link", "console171689018bbfd3b79f59aa3fa1bf93001aac126f7bfa43a3603aec612469ff06868c1e9aa").expect("balance");
+        assert!(bal.confirmed > 0);
     }
 }

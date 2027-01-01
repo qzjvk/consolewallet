@@ -10,12 +10,14 @@ mod wallet;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use anomaly_rune_ui::{
-    Button, ButtonTone, Callout, DensityProfile, Paint, SettingsRow, SettingsSection, SettingsShell, Tone, page,
+    Button, ButtonSize, ButtonTone, Callout, DensityProfile, Paint, SettingsRow, SettingsSection, Tone, page,
 };
-use rune::{AppSpec, Cx, El, TextEdit, Tx, Waker};
+use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, Waker, WindowOptions, col, el, row};
 use rune_kit::TextInput;
 
 use wallet::WalletSnapshot;
+
+const DEFAULT_RPC: &str = "https://console.qzjvk.link";
 
 enum Msg {
     Loaded(Result<WalletSnapshot, String>),
@@ -46,8 +48,13 @@ impl Default for WalletState {
             Err(_) => wallet::generate_seed_hex(),
         };
         let address = wallet::address_from_seed(&seed).unwrap_or_default();
+        let rpc = std::env::var("CONSOLE_RPC_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_RPC.to_string());
         Self {
-            rpc: TextEdit::new("http://127.0.0.1:18081"),
+            rpc: TextEdit::new(rpc),
             seed: TextEdit::new(seed),
             address: TextEdit::new(address),
             to: TextEdit::new(""),
@@ -205,7 +212,7 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
     let rpc = TextInput::new(&s.rpc)
         .large()
         .label("Node RPC URL")
-        .placeholder("http://127.0.0.1:18081")
+        .placeholder(DEFAULT_RPC)
         .on_edit(|s: &mut WalletState| &mut s.rpc)
         .build(p.k);
     let refresh = Button::new("Refresh balance")
@@ -214,8 +221,8 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
         .on_press(|s: &mut WalletState| s.refresh())
         .build(p);
     let node = SettingsSection::new("node", "Node")
-        .caption("CONSOLE JSON-RPC endpoint")
-        .row(SettingsRow::new("rpc", "RPC URL").description("http://host:port of consolenode").control(rpc).build(p))
+        .caption("CONSOLE JSON-RPC endpoint (public node is the default)")
+        .row(SettingsRow::new("rpc", "RPC URL").description("https://console.qzjvk.link or a local/custom node").control(rpc).build(p))
         .row(SettingsRow::new("refresh-row", "Sync").description("Load confirmed and pending balance").control(refresh).build(p));
 
     let seed = TextInput::new(&s.seed)
@@ -283,7 +290,49 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
     .build(p);
 
     let body = page(p, "wallet", [node.build(p), wallet.build(p), send_section.build(p), status]);
-    SettingsShell::new("CONSOLE Wallet", body).build(p)
+
+    let close = Button::new("Close")
+        .size(ButtonSize::Small)
+        .tone(ButtonTone::GhostMuted)
+        .key("close")
+        .on_press_tx(|_: &mut WalletState, tx: &mut Tx| tx.close_window())
+        .build(p);
+    let topbar = row()
+        .key("topbar")
+        .w_full()
+        .h(28.0)
+        .px(16.0)
+        .gap(8.0)
+        .center_y()
+        .window_drag()
+        .child(el().key("drag-space").grow(1.0).h_full().window_drag())
+        .child(close);
+
+    let content = col()
+        .key("content")
+        .w_full()
+        .max_w(720.0)
+        .self_center()
+        .px(22.0)
+        .pb(28.0)
+        .child(body);
+    let scroll = col()
+        .key("scroll")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(content);
+
+    col()
+        .key("window")
+        .role("window")
+        .w_full()
+        .h_full()
+        .fill(p.k.c.bg_deep)
+        .child(topbar)
+        .child(scroll)
 }
 
 fn spec() -> AppSpec<WalletState> {
@@ -295,7 +344,8 @@ fn spec() -> AppSpec<WalletState> {
 }
 
 fn main() {
-    rune::run(spec());
+    let options = WindowOptions::default().borderless(true);
+    App::new(spec()).window_options(options).run();
 }
 
 #[cfg(test)]
@@ -307,5 +357,11 @@ mod tests {
         let s = WalletState::default();
         assert!(wallet::parse_seed(&s.seed.text).is_ok());
         assert!(wallet::valid_address(&s.address.text));
+    }
+
+    #[test]
+    fn default_node_is_public_console_entrypoint() {
+        let s = WalletState::default();
+        assert_eq!(s.rpc.text, "https://console.qzjvk.link");
     }
 }
