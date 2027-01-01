@@ -427,7 +427,6 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
                 "Set a PIN to encrypt a new wallet. The PIN is required every time you open the app."
             };
             let setup = SettingsSection::new("setup-pin", "Secure your wallet")
-                .caption("The private key is encrypted with your PIN (PBKDF2 + AES-256-GCM)")
                 .row(SettingsRow::new("pin", "PIN").description(desc).control(pin).build(p))
                 .row(SettingsRow::new("confirm", "Confirm").description("Re-enter the same PIN").control(confirm).build(p))
                 .row(SettingsRow::new("create-row", "Open wallet").description("Encrypt and unlock").control(create).build(p));
@@ -454,10 +453,10 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
                 .on_press(|s: &mut WalletState, tx: &mut Tx| s.copy_address(tx))
                 .build(p);
             let locked = SettingsSection::new("unlock-wallet", "Unlock wallet")
-                .caption("Enter the PIN you set on this device to decrypt your wallet")
-                .row(SettingsRow::new("pin", "PIN").description("4-12 digit PIN").control(pin).build(p))
+                .row(SettingsRow::new("pin", "PIN").description("Enter the 4-12 digit PIN set on this device").control(pin).build(p))
                 .row(SettingsRow::new("unlock-row", "Unlock").description("Decrypt key in memory for this session").control(unlock).build(p))
-                .row(SettingsRow::new("address-row", "Address").description("Receive address").control(address).control(copy_addr).build(p));
+                .row(SettingsRow::new("address-row", "Address").description("Receive address").control(address).build(p))
+                .row(SettingsRow::new("copy-row", "Copy").description("Copy your public receive address").control(copy_addr).build(p));
             page(p, "locked", [hero, locked.build(p), status])
         };
         let max_w = if width >= 1100.0 { 1040.0 } else { 720.0 };
@@ -520,8 +519,9 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
     };
     let summary = SettingsSection::new("summary", "Wallet")
         .row(balance_row.build(p))
-        .row(SettingsRow::new("address", "Address").description("Share to receive CONSOLE, or use with consoleminer -u to mine").control(address).control(copy_addr).build(p))
-        .row(SettingsRow::new("lock-row", "Security").description("Lock the wallet and clear the key from memory").control(lock).build(p));
+        .row(SettingsRow::new("address", "Address").description("Share to receive CONSOLE, or use with consoleminer -u to mine").control(address).build(p))
+        .row(SettingsRow::new("copy-row", "Copy").description("Copy your public receive address").control(copy_addr).build(p))
+        .row(SettingsRow::new("lock-row", "Security").description("Lock the wallet; the encrypted key stays saved and is restored on unlock").control(lock).build(p));
     let wallet = SettingsSection::new("wallet", "Private key")
         .row(SettingsRow::new("seed", "Private key")
             .description("64-hex Ed25519 key — stored locally in app config. Keep it secret and back it up.")
@@ -637,6 +637,39 @@ mod tests {
         s.busy = true;
         s.unlock();
         assert_eq!(s.screen, Screen::Locked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imported_key_persists_across_lock_and_unlock() {
+        let dir = std::env::temp_dir().join(format!("consolewallet-ui-test3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("seed");
+        let old_seed = wallet::generate_seed_hex();
+        let new_seed = wallet::generate_seed_hex();
+        let mut s = WalletState::default();
+        s.wallet_path = path.display().to_string();
+        s.screen = Screen::SetupPin;
+        s.pending_legacy_seed = Some(old_seed.clone());
+        s.pin = TextEdit::new("4829");
+        s.pin_confirm = TextEdit::new("4829");
+        s.busy = true;
+        s.create_pin();
+        assert_eq!(s.screen, Screen::Unlocked);
+        assert_eq!(s.seed.text, old_seed);
+        s.seed = TextEdit::new(new_seed.clone());
+        s.import_seed();
+        assert!(!s.error, "{}", s.status);
+        assert_eq!(s.address.text, wallet::address_from_seed(&new_seed).unwrap());
+        s.lock();
+        assert_eq!(s.screen, Screen::Locked);
+        assert!(s.seed.text.is_empty());
+        s.pin = TextEdit::new("4829");
+        s.busy = true;
+        s.unlock();
+        assert_eq!(s.screen, Screen::Unlocked);
+        assert_eq!(s.seed.text, new_seed);
+        assert_eq!(s.address.text, wallet::address_from_seed(&new_seed).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
