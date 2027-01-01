@@ -14,6 +14,7 @@ It stores an Ed25519 seed locally, derives a `console1…` address, shows confir
 - **Native Rune + Anomaly UI**: `SettingsSection`/`SettingsRow`, `TextInput`, `Button`, `Callout` with the Anomaly OpenCode theme, in a clean single-column window with no sidebar and the standard Rune desktop close button.
 - **Mobile-ready**: responsive stacked rows, safe-area and soft-keyboard padding, touch-friendly layout, auto-refresh on launch, and Android/iOS Rune hosts.
 - **Private key tools**: **Show key** reveals the 64-hex Ed25519 private key (seed), with copy support; **Generate** and **Import** replace it.
+- **Swap transaction builders**: create `consoles1…` swap addresses (2-of-2 or HTLC), fund them, and build 2-of-2/HTLC claims and timelocked refunds via `src/wallet.rs` (shared with the node's swap consensus rules).
 - **HTTPS by default**: talks to the public node at `https://console.qzjvk.link` using rustls, with `http://` still supported for local/custom nodes.
 
 ## Build & run

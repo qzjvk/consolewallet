@@ -251,6 +251,19 @@ pub fn build_signed_tx(seed_hex: &str, utxos: &[Utxo], tip_height: u64,
     if !valid_address(to) {
         return Err("invalid recipient address".to_string());
     }
+    build_signed_tx_to(seed_hex, utxos, tip_height, to, amount, fee)
+}
+
+pub fn build_swap_funding_tx(seed_hex: &str, utxos: &[Utxo], tip_height: u64,
+                             swap_addr: &str, amount: u64, fee: u64) -> Result<(Tx, u64), String> {
+    if !valid_swap_address(swap_addr) {
+        return Err("invalid swap address".to_string());
+    }
+    build_signed_tx_to(seed_hex, utxos, tip_height, swap_addr, amount, fee)
+}
+
+fn build_signed_tx_to(seed_hex: &str, utxos: &[Utxo], tip_height: u64,
+                      to: &str, amount: u64, fee: u64) -> Result<(Tx, u64), String> {
     if amount == 0 {
         return Err("amount must be greater than zero".to_string());
     }
@@ -294,6 +307,194 @@ pub fn build_signed_tx(seed_hex: &str, utxos: &[Utxo], tip_height: u64,
         input.signature = sig.clone();
     }
     Ok((tx, change))
+}
+
+pub const SWAP_MODE_2OF2: u8 = 1;
+pub const SWAP_MODE_HTLC: u8 = 2;
+pub const SWAP_ADDR_PREFIX: &str = "consoles1";
+pub const SWAP_PAYLOAD_BYTES: usize = 138;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapSpec {
+    pub mode: u8,
+    pub lock_height: u64,
+    pub claim1: String,
+    pub claim2: String,
+    pub refund: String,
+    pub hash: String,
+}
+
+fn decode_pubkey_hex(field: &str) -> Result<[u8; 32], String> {
+    if field.len() != 64 || !field.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid 32-byte hex key".to_string());
+    }
+    let raw = hex::decode(field).map_err(|_| "invalid hex key".to_string())?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+fn encoded_swap_payload(spec: &SwapSpec) -> Result<Vec<u8>, String> {
+    if spec.mode != SWAP_MODE_2OF2 && spec.mode != SWAP_MODE_HTLC {
+        return Err("invalid swap mode".to_string());
+    }
+    if spec.lock_height == 0 {
+        return Err("swap lock height must be > 0".to_string());
+    }
+    let p1 = decode_pubkey_hex(&spec.claim1)?;
+    let p2 = decode_pubkey_hex(&spec.claim2)?;
+    let pr = decode_pubkey_hex(&spec.refund)?;
+    let ph = decode_pubkey_hex(&spec.hash)?;
+    let mut out = Vec::with_capacity(SWAP_PAYLOAD_BYTES);
+    out.push(1u8);
+    out.push(spec.mode);
+    out.extend_from_slice(&spec.lock_height.to_le_bytes());
+    out.extend_from_slice(&p1);
+    out.extend_from_slice(&p2);
+    out.extend_from_slice(&pr);
+    out.extend_from_slice(&ph);
+    Ok(out)
+}
+
+pub fn swap_address(spec: &SwapSpec) -> Result<String, String> {
+    let payload = encoded_swap_payload(spec)?;
+    let payload_hex = hex::encode(&payload);
+    let ck = &sha256_hex(format!("CONSOLE-SWAP-ADDR-v1\n{payload_hex}").as_bytes())[0..8];
+    Ok(format!("{SWAP_ADDR_PREFIX}{payload_hex}{ck}"))
+}
+
+pub fn swap_address_2of2(claim1: &str, claim2: &str, refund: &str, lock_height: u64) -> Result<String, String> {
+    let spec = SwapSpec {
+        mode: SWAP_MODE_2OF2,
+        lock_height,
+        claim1: claim1.to_lowercase(),
+        claim2: claim2.to_lowercase(),
+        refund: refund.to_lowercase(),
+        hash: "0".repeat(64),
+    };
+    swap_address(&spec)
+}
+
+pub fn swap_address_htlc(claim: &str, refund: &str, preimage_hash_hex: &str, lock_height: u64) -> Result<String, String> {
+    let spec = SwapSpec {
+        mode: SWAP_MODE_HTLC,
+        lock_height,
+        claim1: claim.to_lowercase(),
+        claim2: "0".repeat(64),
+        refund: refund.to_lowercase(),
+        hash: preimage_hash_hex.to_lowercase(),
+    };
+    swap_address(&spec)
+}
+
+pub fn parse_swap_address(addr: &str) -> Result<SwapSpec, String> {
+    if !addr.starts_with(SWAP_ADDR_PREFIX) || addr.len() != 293 {
+        return Err("not a swap address".to_string());
+    }
+    let body = &addr[SWAP_ADDR_PREFIX.len()..];
+    let payload_hex = &body[..276];
+    let ck = &body[276..];
+    if !payload_hex.chars().all(|c| c.is_ascii_hexdigit()) || !ck.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid swap address encoding".to_string());
+    }
+    let expected = &sha256_hex(format!("CONSOLE-SWAP-ADDR-v1\n{payload_hex}").as_bytes())[0..8];
+    if !expected.eq_ignore_ascii_case(ck) {
+        return Err("invalid swap address checksum".to_string());
+    }
+    let raw = hex::decode(payload_hex).map_err(|_| "invalid swap address hex".to_string())?;
+    if raw.len() != SWAP_PAYLOAD_BYTES || raw[0] != 1 {
+        return Err("unsupported swap address version".to_string());
+    }
+    let mode = raw[1];
+    if mode != SWAP_MODE_2OF2 && mode != SWAP_MODE_HTLC {
+        return Err("invalid swap mode".to_string());
+    }
+    let mut lh_bytes = [0u8; 8];
+    lh_bytes.copy_from_slice(&raw[2..10]);
+    let lock_height = u64::from_le_bytes(lh_bytes);
+    if lock_height == 0 {
+        return Err("invalid swap lock height".to_string());
+    }
+    Ok(SwapSpec {
+        mode,
+        lock_height,
+        claim1: hex::encode(&raw[10..42]),
+        claim2: hex::encode(&raw[42..74]),
+        refund: hex::encode(&raw[74..106]),
+        hash: hex::encode(&raw[106..138]),
+    })
+}
+
+pub fn valid_swap_address(addr: &str) -> bool {
+    parse_swap_address(addr).is_ok()
+}
+
+fn swap_spend_tx(prev_txid: &str, prev_index: u64, prev_amount: u64, witness: String,
+                 to: &str, fee: u64) -> Result<(Tx, u64), String> {
+    if !valid_address(to) { return Err("invalid recipient address".to_string()); }
+    if fee < MIN_FEE { return Err(format!("fee must be at least {}", format_amount(MIN_FEE))); }
+    if prev_amount <= fee { return Err("swap amount does not cover fee".to_string()); }
+    let out_amount = prev_amount - fee;
+    let tx = Tx {
+        version: 1,
+        inputs: vec![TxIn { prev_txid: prev_txid.to_string(), prev_index, signature: witness }],
+        outputs: vec![TxOut { address: to.to_string(), amount: out_amount }],
+        locktime: 0,
+    };
+    Ok((tx, out_amount))
+}
+
+fn swap_sighash_for(prev_txid: &str, prev_index: u64, to: &str, out_amount: u64) -> String {
+    let unsigned = Tx {
+        version: 1,
+        inputs: vec![TxIn { prev_txid: prev_txid.to_string(), prev_index, signature: String::new() }],
+        outputs: vec![TxOut { address: to.to_string(), amount: out_amount }],
+        locktime: 0,
+    };
+    tx_sighash(&unsigned)
+}
+
+pub fn build_swap_claim_2of2(swap_addr: &str, prev_txid: &str, prev_index: u64, prev_amount: u64,
+                             sig_seed1_hex: &str, sig_seed2_hex: &str,
+                             to: &str, fee: u64) -> Result<(Tx, u64), String> {
+    let spec = parse_swap_address(swap_addr)?;
+    if spec.mode != SWAP_MODE_2OF2 { return Err("not a 2-of-2 swap address".to_string()); }
+    let out_amount = prev_amount.checked_sub(fee).filter(|v| *v > 0).ok_or("swap amount does not cover fee")?;
+    let sh = swap_sighash_for(prev_txid, prev_index, to, out_amount);
+    let k1 = SigningKey::from_bytes(&parse_seed(sig_seed1_hex)?);
+    let k2 = SigningKey::from_bytes(&parse_seed(sig_seed2_hex)?);
+    let witness = format!("{}{}", hex::encode(k1.sign(sh.as_bytes()).to_bytes()), hex::encode(k2.sign(sh.as_bytes()).to_bytes()));
+    swap_spend_tx(prev_txid, prev_index, prev_amount, witness, to, fee)
+}
+
+pub fn build_swap_refund(swap_addr: &str, prev_txid: &str, prev_index: u64, prev_amount: u64,
+                         refund_seed_hex: &str, to: &str, fee: u64) -> Result<(Tx, u64), String> {
+    let spec = parse_swap_address(swap_addr)?;
+    let _ = spec;
+    let out_amount = prev_amount.checked_sub(fee).filter(|v| *v > 0).ok_or("swap amount does not cover fee")?;
+    let sh = swap_sighash_for(prev_txid, prev_index, to, out_amount);
+    let key = SigningKey::from_bytes(&parse_seed(refund_seed_hex)?);
+    let witness = hex::encode(key.sign(sh.as_bytes()).to_bytes());
+    swap_spend_tx(prev_txid, prev_index, prev_amount, witness, to, fee)
+}
+
+pub fn build_swap_claim_htlc(swap_addr: &str, prev_txid: &str, prev_index: u64, prev_amount: u64,
+                            claim_seed_hex: &str, preimage_hex: &str,
+                            to: &str, fee: u64) -> Result<(Tx, u64), String> {
+    let spec = parse_swap_address(swap_addr)?;
+    if spec.mode != SWAP_MODE_HTLC { return Err("not an HTLC swap address".to_string()); }
+    if preimage_hex.len() != 64 || !preimage_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("preimage must be 32 bytes hex".to_string());
+    }
+    let pre = hex::decode(preimage_hex).map_err(|_| "invalid preimage hex".to_string())?;
+    if sha256_hex(&pre) != spec.hash {
+        return Err("preimage does not match swap hashlock".to_string());
+    }
+    let out_amount = prev_amount.checked_sub(fee).filter(|v| *v > 0).ok_or("swap amount does not cover fee")?;
+    let sh = swap_sighash_for(prev_txid, prev_index, to, out_amount);
+    let key = SigningKey::from_bytes(&parse_seed(claim_seed_hex)?);
+    let witness = format!("{}{}", hex::encode(key.sign(sh.as_bytes()).to_bytes()), preimage_hex.to_lowercase());
+    swap_spend_tx(prev_txid, prev_index, prev_amount, witness, to, fee)
 }
 
 fn http_request(base: &str, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
@@ -423,6 +624,60 @@ mod tests {
         let addr = address_from_seed(&seed).unwrap();
         assert_eq!(addr, "console179b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad04966484cf01d1");
         assert!(valid_address(&addr));
+    }
+
+    #[test]
+    fn swap_address_roundtrip_and_htlc_claim_refund() {
+        let s1 = hex::encode((1u8..=32u8).collect::<Vec<u8>>());
+        let s2 = hex::encode((33u8..=64u8).collect::<Vec<u8>>());
+        let sr = hex::encode((65u8..=96u8).collect::<Vec<u8>>());
+        let pk1 = pubkey_hex_from_seed(&s1).unwrap();
+        let pk2 = pubkey_hex_from_seed(&s2).unwrap();
+        let pkr = pubkey_hex_from_seed(&sr).unwrap();
+        let a1 = swap_address_2of2(&pk1, &pk2, &pkr, 1000).unwrap();
+        let sp1 = parse_swap_address(&a1).unwrap();
+        assert_eq!(sp1.mode, SWAP_MODE_2OF2);
+        assert_eq!(sp1.lock_height, 1000);
+        assert_eq!(sp1.claim1, pk1);
+        assert_eq!(sp1.claim2, pk2);
+        assert_eq!(sp1.refund, pkr);
+        let a2 = swap_address_htlc(&pk1, &pkr, &"66".repeat(32), 2000).unwrap();
+        let sp2 = parse_swap_address(&a2).unwrap();
+        assert_eq!(sp2.mode, SWAP_MODE_HTLC);
+        assert_eq!(sp2.lock_height, 2000);
+        assert_eq!(sp2.hash, "66".repeat(32));
+        assert!(valid_swap_address(&a1));
+        assert!(!valid_address(&a1));
+
+        let pre = "00".repeat(32);
+        let hash = sha256_hex(&hex::decode(&pre).unwrap());
+        let a3 = swap_address_htlc(&pk1, &pkr, &hash, 2000).unwrap();
+        let (tx, _) = build_swap_claim_htlc(&a3, &"ab".repeat(32), 1, COIN, &s1, &pre,
+                                            "console179b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad04966484cf01d1", DEFAULT_FEE).unwrap();
+        assert_eq!(tx.inputs[0].signature.len(), 192);
+        assert!(tx.inputs[0].signature.ends_with(&pre));
+        let (rtx, _) = build_swap_refund(&a3, &"ab".repeat(32), 1, COIN, &sr,
+                                         "console179b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad04966484cf01d1", DEFAULT_FEE).unwrap();
+        assert_eq!(rtx.inputs[0].signature.len(), 128);
+
+        let (ctx, _) = build_swap_claim_2of2(&a1, &"ab".repeat(32), 1, COIN, &s1, &s2,
+                                             "console179b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad04966484cf01d1", DEFAULT_FEE).unwrap();
+        assert_eq!(ctx.inputs[0].signature.len(), 256);
+    }
+
+    #[test]
+    fn swap_funding_tx_outputs_to_swap_address() {
+        let s1 = hex::encode((1u8..=32u8).collect::<Vec<u8>>());
+        let pk1 = pubkey_hex_from_seed(&s1).unwrap();
+        let pk2 = pubkey_hex_from_seed(&hex::encode((33u8..=64u8).collect::<Vec<u8>>())).unwrap();
+        let pkr = pubkey_hex_from_seed(&hex::encode((65u8..=96u8).collect::<Vec<u8>>())).unwrap();
+        let send = address_from_seed(&s1).unwrap();
+        let swap = swap_address_htlc(&pk1, &pkr, &sha256_hex(b"secret-preimage-32-bytes-long!!!"), 500).unwrap();
+        let utxos = vec![Utxo { txid: sha256_hex(b"prev"), index: 0, address: send, amount: 2 * COIN, height: 1, coinbase: false }];
+        let (tx, change) = build_swap_funding_tx(&s1, &utxos, 100, &swap, COIN, DEFAULT_FEE).unwrap();
+        assert_eq!(tx.outputs[0].address, swap);
+        assert_eq!(tx.outputs[0].amount, COIN);
+        assert_eq!(change, COIN - DEFAULT_FEE);
     }
 
     #[test]
