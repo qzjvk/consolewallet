@@ -70,6 +70,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "rand",
+ "ring",
  "rune",
  "rune-kit",
  "rune-theme-opencode",

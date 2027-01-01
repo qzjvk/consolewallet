@@ -3,8 +3,12 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use ring::pbkdf2;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 pub const COIN: u64 = 100_000_000;
@@ -110,15 +114,57 @@ pub fn default_wallet_path() -> String {
     }
 }
 
-/// Persist a seed atomically with owner-only permissions on Unix.
-pub fn save_wallet_file(path: &str, seed_hex: &str) -> Result<(), String> {
-    parse_seed(seed_hex)?;
+pub const WALLET_FILE_VERSION: u32 = 2;
+pub const KDF_ITERATIONS: u32 = 210_000;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct EncryptedWalletFile {
+    version: u32,
+    kdf: String,
+    iterations: u32,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+    address: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalletFileKind {
+    Missing,
+    LegacySeed(String),
+    Encrypted { address: String },
+}
+
+pub fn validate_pin(pin: &str) -> Result<(), String> {
+    if pin.len() < 4 || pin.len() > 12 || !pin.chars().all(|c| c.is_ascii_digit()) {
+        return Err("PIN must be 4-12 digits".to_string());
+    }
+    Ok(())
+}
+
+fn derive_pin_key(pin: &str, salt: &[u8], iterations: u32) -> Result<[u8; 32], String> {
+    validate_pin(pin)?;
+    if iterations < 10_000 {
+        return Err("invalid KDF iterations".to_string());
+    }
+    let mut key = [0u8; 32];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(iterations).ok_or("invalid iterations")?,
+        salt,
+        pin.as_bytes(),
+        &mut key,
+    );
+    Ok(key)
+}
+
+fn write_atomic_private(path: &str, content: &str) -> Result<(), String> {
     let p = std::path::Path::new(path);
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create wallet dir: {e}"))?;
     }
     let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, format!("{}\n", seed_hex.trim())).map_err(|e| format!("cannot write {path}: {e}"))?;
+    std::fs::write(&tmp, content).map_err(|e| format!("cannot write {path}: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -128,18 +174,103 @@ pub fn save_wallet_file(path: &str, seed_hex: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Load a 0600 seed file, or create a new wallet there on first launch.
-pub fn load_or_create_wallet_file(path: &str) -> Result<String, String> {
+pub fn inspect_wallet_file(path: &str) -> Result<WalletFileKind, String> {
     let p = std::path::Path::new(path);
-    if p.exists() {
-        let seed = std::fs::read_to_string(p).map_err(|e| format!("cannot read {path}: {e}"))?;
-        let seed = seed.trim().to_string();
-        parse_seed(&seed)?;
-        return Ok(seed);
+    if !p.exists() {
+        return Ok(WalletFileKind::Missing);
     }
-    let seed = generate_seed_hex();
-    save_wallet_file(path, &seed)?;
-    Ok(seed)
+    let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        let parsed: EncryptedWalletFile = serde_json::from_str(trimmed)
+            .map_err(|_| "wallet file is corrupt or has an unsupported format".to_string())?;
+        if parsed.version != WALLET_FILE_VERSION || parsed.kdf != "pbkdf2-hmac-sha256" {
+            return Err("unsupported wallet file version".to_string());
+        }
+        Ok(WalletFileKind::Encrypted { address: parsed.address })
+    } else {
+        parse_seed(trimmed)?;
+        Ok(WalletFileKind::LegacySeed(trimmed.to_string()))
+    }
+}
+
+/// Encrypt a seed with a PIN-derived AES-256-GCM key and save atomically (0600).
+pub fn save_encrypted_wallet(path: &str, seed_hex: &str, pin: &str) -> Result<(), String> {
+    let seed = parse_seed(seed_hex)?;
+    validate_pin(pin)?;
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let key_bytes = derive_pin_key(pin, &salt, KDF_ITERATIONS)?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        .map_err(|_| "cannot initialize wallet encryption".to_string())?;
+    let key = LessSafeKey::new(unbound);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut in_out = seed.to_vec();
+    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| "cannot encrypt wallet".to_string())?;
+    let record = EncryptedWalletFile {
+        version: WALLET_FILE_VERSION,
+        kdf: "pbkdf2-hmac-sha256".to_string(),
+        iterations: KDF_ITERATIONS,
+        salt: hex::encode(salt),
+        nonce: hex::encode(nonce_bytes),
+        ciphertext: hex::encode(&in_out),
+        address: address_from_seed(seed_hex)?,
+    };
+    let body = serde_json::to_string_pretty(&record).map_err(|e| format!("cannot encode wallet: {e}"))?;
+    write_atomic_private(path, &(body + "\n"))
+}
+
+/// Decrypt an encrypted wallet file with the PIN; returns the 64-hex seed.
+pub fn load_encrypted_wallet(path: &str, pin: &str) -> Result<String, String> {
+    validate_pin(pin)?;
+    let text = std::fs::read_to_string(path).map_err(|_| "wallet file not found".to_string())?;
+    let parsed: EncryptedWalletFile = serde_json::from_str(text.trim())
+        .map_err(|_| "wallet file is corrupt".to_string())?;
+    if parsed.version != WALLET_FILE_VERSION || parsed.kdf != "pbkdf2-hmac-sha256" {
+        return Err("unsupported wallet file version".to_string());
+    }
+    let salt = hex::decode(&parsed.salt).map_err(|_| "corrupt wallet salt".to_string())?;
+    let nonce_raw = hex::decode(&parsed.nonce).map_err(|_| "corrupt wallet nonce".to_string())?;
+    let mut data = hex::decode(&parsed.ciphertext).map_err(|_| "corrupt wallet ciphertext".to_string())?;
+    if salt.len() != 16 || nonce_raw.len() != 12 {
+        return Err("corrupt wallet encryption parameters".to_string());
+    }
+    let mut nonce_arr = [0u8; 12];
+    nonce_arr.copy_from_slice(&nonce_raw);
+    let key_bytes = derive_pin_key(pin, &salt, parsed.iterations)?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        .map_err(|_| "cannot initialize wallet decryption".to_string())?;
+    let key = LessSafeKey::new(unbound);
+    let nonce = Nonce::assume_unique_for_key(nonce_arr);
+    let plain = key.open_in_place(nonce, Aad::empty(), &mut data)
+        .map_err(|_| "wrong PIN or corrupted wallet".to_string())?;
+    let seed_hex = hex::encode(plain);
+    parse_seed(&seed_hex)?;
+    if address_from_seed(&seed_hex)? != parsed.address {
+        return Err("wallet address mismatch — file is corrupted".to_string());
+    }
+    Ok(seed_hex)
+}
+
+/// Legacy plain seed helpers (only used for migration/tests; never for new saves).
+pub fn save_wallet_file(path: &str, seed_hex: &str) -> Result<(), String> {
+    parse_seed(seed_hex)?;
+    write_atomic_private(path, &format!("{}\n", seed_hex.trim()))
+}
+
+pub fn load_or_create_wallet_file(path: &str) -> Result<String, String> {
+    match inspect_wallet_file(path)? {
+        WalletFileKind::LegacySeed(s) => Ok(s),
+        WalletFileKind::Missing => {
+            let seed = generate_seed_hex();
+            save_wallet_file(path, &seed)?;
+            Ok(seed)
+        }
+        WalletFileKind::Encrypted { .. } => Err("wallet is PIN-encrypted".to_string()),
+    }
 }
 
 pub fn generate_seed_hex() -> String {
@@ -596,6 +727,33 @@ mod tests {
         assert_eq!(parse_amount("12.345").unwrap(), 1_234_500_000);
         assert!(parse_amount("1.123456789").is_err());
         assert_eq!(format_amount(1_234_500_000), "12.345");
+    }
+
+    #[test]
+    fn encrypted_wallet_pin_roundtrip_and_wrong_pin() {
+        let dir = std::env::temp_dir().join(format!("consolewallet-enc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("seed");
+        let path_s = path.display().to_string();
+        let seed = hex::encode((11u8..=42u8).collect::<Vec<u8>>());
+        save_encrypted_wallet(&path_s, &seed, "4829").unwrap();
+        assert!(inspect_wallet_file(&path_s).unwrap() == WalletFileKind::Encrypted {
+            address: address_from_seed(&seed).unwrap()
+        });
+        assert_eq!(load_encrypted_wallet(&path_s, "4829").unwrap(), seed);
+        assert!(load_encrypted_wallet(&path_s, "0000").is_err());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(&seed));
+        assert!(raw.contains("ciphertext"));
+        assert!(validate_pin("123").is_err());
+        assert!(validate_pin("abcd").is_err());
+        assert!(validate_pin("1234").is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

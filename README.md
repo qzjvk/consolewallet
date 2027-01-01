@@ -6,7 +6,8 @@ It stores an Ed25519 seed locally, derives a `console1…` address, shows confir
 
 ## Features
 
-- **Non-custodial keys**: 32-byte Ed25519 seed generated with the OS RNG, stored in the platform app config directory via Rune `AppDirs` (`~/.config/consolewallet/seed` on Linux, app-private storage on Android/iOS; override with `CONSOLE_WALLET_FILE`, 0600). Import and generate now persist the new key atomically.
+- **PIN-encrypted non-custodial keys**: 32-byte Ed25519 seed generated with the OS RNG, encrypted at rest with a user-defined 4–12 digit PIN using PBKDF2-HMAC-SHA256 (210,000 iterations) + AES-256-GCM. Stored in the platform app config directory via Rune `AppDirs` (`~/.config/consolewallet/seed` on Linux, app-private storage on Android/iOS; override with `CONSOLE_WALLET_FILE`, 0600). Existing plain seed files are migrated to the encrypted vault when you set a PIN. Lock/unlock support and automatic PIN gate on launch.
+- **Reliable address copy** — explicit **Copy address** button (available when locked too) and private-key import that encrypts and saves immediately.
 - **`console1…` addresses**: Ed25519 public key + 8-hex SHA-256 checksum; validated locally and by the node.
 - **Balance**: confirmed / spendable (coinbase outputs unlock after 10 blocks) / pending mempool balance, chain height, total supply, peer count.
 - **Send CONSOLE**: choose recipient and amount, select spendable UTXOs, create change output, sign canonical tx body with Ed25519, submit to `/v1/tx`.

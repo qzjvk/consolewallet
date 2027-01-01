@@ -24,7 +24,19 @@ enum Msg {
     Sent(Result<String, String>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    SetupPin,
+    Locked,
+    Unlocked,
+}
+
 struct WalletState {
+    screen: Screen,
+    pin: TextEdit,
+    pin_confirm: TextEdit,
+    active_pin: String,
+    pending_legacy_seed: Option<String>,
     rpc: TextEdit,
     seed: TextEdit,
     address: TextEdit,
@@ -45,25 +57,37 @@ impl Default for WalletState {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         let path = wallet::default_wallet_path();
-        let seed = match wallet::load_or_create_wallet_file(&path) {
-            Ok(s) => s,
-            Err(_) => wallet::generate_seed_hex(),
+        let (screen, pending_legacy_seed, address, status, error) = match wallet::inspect_wallet_file(&path) {
+            Ok(wallet::WalletFileKind::Missing) => {
+                (Screen::SetupPin, None, String::new(), "Create a PIN to encrypt your new wallet".to_string(), false)
+            }
+            Ok(wallet::WalletFileKind::LegacySeed(seed)) => {
+                (Screen::SetupPin, Some(seed), String::new(), "Existing wallet found — set a PIN to encrypt it".to_string(), false)
+            }
+            Ok(wallet::WalletFileKind::Encrypted { address }) => {
+                (Screen::Locked, None, address, "Enter your PIN to unlock this wallet".to_string(), false)
+            }
+            Err(e) => (Screen::SetupPin, None, String::new(), format!("Wallet file error: {e}"), true),
         };
-        let address = wallet::address_from_seed(&seed).unwrap_or_default();
         let rpc = std::env::var("CONSOLE_RPC_URL")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| DEFAULT_RPC.to_string());
         Self {
+            screen,
+            pin: TextEdit::new(""),
+            pin_confirm: TextEdit::new(""),
+            active_pin: String::new(),
+            pending_legacy_seed,
             rpc: TextEdit::new(rpc),
-            seed: TextEdit::new(seed),
+            seed: TextEdit::new(""),
             address: TextEdit::new(address),
             to: TextEdit::new(""),
             amount: TextEdit::new("0.001"),
-            balance: "Press Refresh to load your balance".to_string(),
-            status: format!("Wallet file: {path}"),
-            error: false,
+            balance: "Unlock the wallet to load your balance".to_string(),
+            status,
+            error,
             busy: false,
             show_key: false,
             wallet_path: path.clone(),
@@ -75,18 +99,102 @@ impl Default for WalletState {
 }
 
 impl WalletState {
+    fn create_pin(&mut self) {
+        let pin = self.pin.text.trim().to_string();
+        let confirm = self.pin_confirm.text.trim().to_string();
+        if let Err(e) = wallet::validate_pin(&pin) {
+            self.error = true;
+            self.status = e;
+            return;
+        }
+        if pin != confirm {
+            self.error = true;
+            self.status = "PINs do not match".to_string();
+            return;
+        }
+        let seed = self.pending_legacy_seed.clone().unwrap_or_else(wallet::generate_seed_hex);
+        match wallet::save_encrypted_wallet(&self.wallet_path, &seed, &pin) {
+            Ok(()) => {
+                self.address = TextEdit::new(wallet::address_from_seed(&seed).unwrap_or_default());
+                self.seed = TextEdit::new(seed);
+                self.active_pin = pin;
+                self.pending_legacy_seed = None;
+                self.pin = TextEdit::new("");
+                self.pin_confirm = TextEdit::new("");
+                self.screen = Screen::Unlocked;
+                self.error = false;
+                self.status = format!("Wallet encrypted and unlocked ({})", self.wallet_path);
+                self.refresh();
+            }
+            Err(e) => {
+                self.error = true;
+                self.status = e;
+            }
+        }
+    }
+
+    fn unlock(&mut self) {
+        let pin = self.pin.text.trim().to_string();
+        match wallet::load_encrypted_wallet(&self.wallet_path, &pin) {
+            Ok(seed) => {
+                self.address = TextEdit::new(wallet::address_from_seed(&seed).unwrap_or_default());
+                self.seed = TextEdit::new(seed);
+                self.active_pin = pin;
+                self.pin = TextEdit::new("");
+                self.screen = Screen::Unlocked;
+                self.error = false;
+                self.status = "Wallet unlocked".to_string();
+                self.refresh();
+            }
+            Err(e) => {
+                self.error = true;
+                self.status = e;
+            }
+        }
+    }
+
+    fn lock(&mut self) {
+        self.seed = TextEdit::new("");
+        self.active_pin.clear();
+        self.show_key = false;
+        self.busy = false;
+        self.error = false;
+        self.balance = "Unlock the wallet to load your balance".to_string();
+        self.pin = TextEdit::new("");
+        self.screen = Screen::Locked;
+        self.status = "Wallet locked — enter your PIN to unlock".to_string();
+    }
+
+    fn copy_address(&mut self, tx: &mut Tx) {
+        let addr = self.address.text.trim().to_string();
+        if addr.is_empty() {
+            self.error = true;
+            self.status = "No address available yet".to_string();
+            return;
+        }
+        tx.copy(addr);
+        self.error = false;
+        self.status = "Address copied to clipboard".to_string();
+    }
+
     fn import_seed(&mut self) {
+        if self.screen != Screen::Unlocked || self.active_pin.is_empty() {
+            self.error = true;
+            self.status = "Unlock the wallet first".to_string();
+            return;
+        }
         let seed = self.seed.text.trim().to_string();
         match wallet::address_from_seed(&seed) {
             Ok(addr) => {
-                match wallet::save_wallet_file(&self.wallet_path, &seed) {
+                match wallet::save_encrypted_wallet(&self.wallet_path, &seed, &self.active_pin) {
                     Ok(()) => {
                         self.error = false;
-                        self.status = format!("Key saved to {}", self.wallet_path);
+                        self.status = format!("Private key imported and encrypted in {}", self.wallet_path);
                     }
                     Err(e) => {
                         self.error = true;
-                        self.status = format!("Key loaded, but {e}");
+                        self.status = format!("Key loaded, but save failed: {e}");
+                        return;
                     }
                 }
                 self.address = TextEdit::new(addr);
@@ -104,14 +212,21 @@ impl WalletState {
     }
 
     fn generate(&mut self) {
+        if self.screen != Screen::Unlocked || self.active_pin.is_empty() {
+            self.error = true;
+            self.status = "Unlock the wallet first".to_string();
+            return;
+        }
         let seed = wallet::generate_seed_hex();
         self.seed = TextEdit::new(seed);
         self.import_seed();
-        self.status = format!("Generated a new wallet and saved it to {} — back up your seed!", self.wallet_path);
+        if !self.error {
+            self.status = format!("Generated a new wallet and encrypted it in {} — back up your seed!", self.wallet_path);
+        }
     }
 
     fn refresh(&mut self) {
-        if self.busy {
+        if self.busy || self.screen != Screen::Unlocked {
             return;
         }
         let seed = self.seed.text.trim().to_string();
@@ -136,7 +251,7 @@ impl WalletState {
     }
 
     fn send(&mut self) {
-        if self.busy {
+        if self.busy || self.screen != Screen::Unlocked {
             return;
         }
         let seed = self.seed.text.trim().to_string();
@@ -169,6 +284,7 @@ impl WalletState {
                 Ok(Msg::Loaded(res)) => {
                     changed = true;
                     self.busy = false;
+                    if self.screen != Screen::Unlocked { continue; }
                     match res {
                         Ok(snap) => {
                             self.address = TextEdit::new(snap.address);
@@ -193,6 +309,7 @@ impl WalletState {
                 Ok(Msg::Sent(res)) => {
                     changed = true;
                     self.busy = false;
+                    if self.screen != Screen::Unlocked { continue; }
                     match res {
                         Ok(txid) => {
                             self.status = format!("Transaction accepted by node: {txid}");
@@ -216,12 +333,45 @@ impl WalletState {
 
 fn setup(s: &mut WalletState, waker: Waker) {
     s.waker = Some(waker);
-    // Auto-refresh once on launch (mobile & desktop) so the balance is not blank.
-    s.refresh();
+    if s.screen == Screen::Unlocked {
+        s.refresh();
+    }
 }
 
 fn poll(s: &mut WalletState, _now: f64, _tx: &mut Tx) -> bool {
     s.poll_messages()
+}
+
+fn wrap_view(p: Paint, body: El, top: f32, right: f32, bottom_pad: f32, left: f32,
+             side: f32, touch: bool, max_w: f32) -> El {
+    let content = col()
+        .key("content")
+        .w_full()
+        .max_w(max_w)
+        .self_center()
+        .px(side)
+        .pt(if touch { 14.0 } else { 18.0 })
+        .pb(if touch { 24.0 } else { 28.0 })
+        .child(body);
+    let scroll = col()
+        .key("scroll")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .pt(top)
+        .pr(right)
+        .pb(bottom_pad)
+        .pl(left)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(content);
+    col()
+        .key("window")
+        .role("window")
+        .w_full()
+        .h_full()
+        .fill(p.k.c.bg_deep)
+        .child(scroll)
 }
 
 fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
@@ -237,6 +387,82 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
         p.layout.compact_nav = true;
     }
     let side = if touch || width < 560.0 { 16.0 } else { 22.0 };
+    let hero = col()
+        .key("hero")
+        .gap(4.0)
+        .child(text("CONSOLE Wallet").font(p.headline()).color(p.text()))
+        .child(text("Native CONSOLE wallet · keys stay local").font(p.description()).color(p.muted()));
+
+    if s.screen != Screen::Unlocked {
+        let status = Callout::new(
+            "status",
+            if s.error { Tone::Danger } else { Tone::Accent },
+            "Wallet status",
+        )
+        .description(s.status.clone())
+        .build(p);
+        let body = if s.screen == Screen::SetupPin {
+            let pin = TextInput::new(&s.pin)
+                .large()
+                .label("New PIN (4-12 digits)")
+                .placeholder("4-12 digits")
+                .secure()
+                .on_edit(|s: &mut WalletState| &mut s.pin)
+                .build(p.k);
+            let confirm = TextInput::new(&s.pin_confirm)
+                .large()
+                .label("Confirm PIN")
+                .placeholder("Re-enter PIN")
+                .secure()
+                .on_edit(|s: &mut WalletState| &mut s.pin_confirm)
+                .build(p.k);
+            let create = Button::new("Create PIN & open wallet")
+                .tone(ButtonTone::Primary)
+                .key("create-pin")
+                .on_press(|s: &mut WalletState| s.create_pin())
+                .build(p);
+            let desc = if s.pending_legacy_seed.is_some() {
+                "Existing wallet found. Set a PIN to encrypt it and unlock the wallet."
+            } else {
+                "Set a PIN to encrypt a new wallet. The PIN is required every time you open the app."
+            };
+            let setup = SettingsSection::new("setup-pin", "Secure your wallet")
+                .caption("The private key is encrypted with your PIN (PBKDF2 + AES-256-GCM)")
+                .row(SettingsRow::new("pin", "PIN").description(desc).control(pin).build(p))
+                .row(SettingsRow::new("confirm", "Confirm").description("Re-enter the same PIN").control(confirm).build(p))
+                .row(SettingsRow::new("create-row", "Open wallet").description("Encrypt and unlock").control(create).build(p));
+            page(p, "setup", [hero, setup.build(p), status])
+        } else {
+            let pin = TextInput::new(&s.pin)
+                .large()
+                .label("PIN")
+                .placeholder("Enter PIN")
+                .secure()
+                .on_edit(|s: &mut WalletState| &mut s.pin)
+                .build(p.k);
+            let unlock = Button::new("Unlock")
+                .tone(ButtonTone::Primary)
+                .key("unlock")
+                .on_press(|s: &mut WalletState| s.unlock())
+                .build(p);
+            let address = TextInput::new(&s.address)
+                .label("Address")
+                .read_only(true)
+                .build(p.k);
+            let copy_addr = Button::new("Copy address")
+                .key("copy-address")
+                .on_press(|s: &mut WalletState, tx: &mut Tx| s.copy_address(tx))
+                .build(p);
+            let locked = SettingsSection::new("unlock-wallet", "Unlock wallet")
+                .caption("Enter the PIN you set on this device to decrypt your wallet")
+                .row(SettingsRow::new("pin", "PIN").description("4-12 digit PIN").control(pin).build(p))
+                .row(SettingsRow::new("unlock-row", "Unlock").description("Decrypt key in memory for this session").control(unlock).build(p))
+                .row(SettingsRow::new("address-row", "Address").description("Receive address").control(address).control(copy_addr).build(p));
+            page(p, "locked", [hero, locked.build(p), status])
+        };
+        let max_w = if width >= 1100.0 { 1040.0 } else { 720.0 };
+        return wrap_view(p, body, top, right, bottom_pad, left, side, touch, max_w);
+    }
 
     let rpc = TextInput::new(&s.rpc)
         .large()
@@ -276,8 +502,15 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
     let address = TextInput::new(&s.address)
         .label("Address")
         .read_only(true)
-        .copy_button()
         .build(p.k);
+    let copy_addr = Button::new("Copy address")
+        .key("copy-address")
+        .on_press(|s: &mut WalletState, tx: &mut Tx| s.copy_address(tx))
+        .build(p);
+    let lock = Button::new("Lock wallet")
+        .key("lock-wallet")
+        .on_press(|s: &mut WalletState| s.lock())
+        .build(p);
     let balance_row = if s.busy {
         SettingsRow::new("balance", "Balance").status("Working…", Tone::Muted)
     } else if s.error {
@@ -287,7 +520,8 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
     };
     let summary = SettingsSection::new("summary", "Wallet")
         .row(balance_row.build(p))
-        .row(SettingsRow::new("address", "Address").description("Share to receive CONSOLE, or use with consoleminer -u to mine").control(address).build(p));
+        .row(SettingsRow::new("address", "Address").description("Share to receive CONSOLE, or use with consoleminer -u to mine").control(address).control(copy_addr).build(p))
+        .row(SettingsRow::new("lock-row", "Security").description("Lock the wallet and clear the key from memory").control(lock).build(p));
     let wallet = SettingsSection::new("wallet", "Private key")
         .row(SettingsRow::new("seed", "Private key")
             .description("64-hex Ed25519 key — stored locally in app config. Keep it secret and back it up.")
@@ -332,43 +566,10 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
     .description(s.status.clone())
     .build(p);
 
-    let hero = col()
-        .key("hero")
-        .gap(4.0)
-        .child(text("CONSOLE Wallet").font(p.headline()).color(p.text()))
-        .child(text("Native CONSOLE wallet · keys stay local").font(p.description()).color(p.muted()));
-
     let body = page(p, "wallet", [hero, summary.build(p), send_section.build(p), node.build(p), wallet.build(p), status]);
 
-    let content = col()
-        .key("content")
-        .w_full()
-        .max_w(720.0)
-        .self_center()
-        .px(side)
-        .pt(if touch { 14.0 } else { 18.0 })
-        .pb(if touch { 24.0 } else { 28.0 })
-        .child(body);
-    let scroll = col()
-        .key("scroll")
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .pt(top)
-        .pr(right)
-        .pb(bottom_pad)
-        .pl(left)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(content);
-
-    col()
-        .key("window")
-        .role("window")
-        .w_full()
-        .h_full()
-        .fill(p.k.c.bg_deep)
-        .child(scroll)
+    let max_w = if width >= 1100.0 { 1040.0 } else { 720.0 };
+    wrap_view(p, body, top, right, bottom_pad, left, side, touch, max_w)
 }
 fn spec() -> AppSpec<WalletState> {
     AppSpec {
@@ -404,10 +605,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn staging_does_not_leave_seed_empty() {
-        let s = WalletState::default();
-        assert!(wallet::parse_seed(&s.seed.text).is_ok());
+    fn pin_setup_encrypts_locks_and_unlocks() {
+        let dir = std::env::temp_dir().join(format!("consolewallet-ui-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("seed");
+        let seed = wallet::generate_seed_hex();
+        let mut s = WalletState::default();
+        s.wallet_path = path.display().to_string();
+        s.screen = Screen::SetupPin;
+        s.pending_legacy_seed = Some(seed.clone());
+        s.pin = TextEdit::new("4829");
+        s.pin_confirm = TextEdit::new("4829");
+        s.busy = true; // skip background RPC during unit test
+        s.create_pin();
+        assert_eq!(s.screen, Screen::Unlocked);
+        assert!(!s.error, "{}", s.status);
+        assert_eq!(s.seed.text, seed);
         assert!(wallet::valid_address(&s.address.text));
+        assert_eq!(wallet::load_encrypted_wallet(&path.display().to_string(), "4829").unwrap(), seed);
+        s.lock();
+        assert_eq!(s.screen, Screen::Locked);
+        assert!(s.seed.text.is_empty());
+        s.pin = TextEdit::new("4829");
+        s.busy = true;
+        s.unlock();
+        assert_eq!(s.screen, Screen::Unlocked);
+        assert_eq!(s.seed.text, seed);
+        s.pin = TextEdit::new("0000");
+        s.lock();
+        s.pin = TextEdit::new("0000");
+        s.busy = true;
+        s.unlock();
+        assert_eq!(s.screen, Screen::Locked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_pin_or_mismatched_confirmation_stays_locked() {
+        let dir = std::env::temp_dir().join(format!("consolewallet-ui-test2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = WalletState::default();
+        s.wallet_path = dir.join("seed").display().to_string();
+        s.screen = Screen::SetupPin;
+        s.pending_legacy_seed = Some(wallet::generate_seed_hex());
+        s.pin = TextEdit::new("1234");
+        s.pin_confirm = TextEdit::new("9999");
+        s.busy = true;
+        s.create_pin();
+        assert_eq!(s.screen, Screen::SetupPin);
+        assert!(s.error);
+        s.pin_confirm = TextEdit::new("1234");
+        s.pin = TextEdit::new("12ab");
+        s.create_pin();
+        assert_eq!(s.screen, Screen::SetupPin);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
