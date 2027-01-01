@@ -11,7 +11,7 @@ It stores an Ed25519 seed locally, derives a `console1…` address, shows confir
 - **Balance**: confirmed / spendable (coinbase outputs unlock after 10 blocks) / pending mempool balance, chain height, total supply, peer count.
 - **Send CONSOLE**: choose recipient and amount, select spendable UTXOs, create change output, sign canonical tx body with Ed25519, submit to `/v1/tx`.
 - **Mine to this wallet**: the address is directly usable with `consoleminer -o wss://console.qzjvk.link -u <address>` (or browser mining at https://miner.qzjvk.link); block rewards and fees land in this wallet and become spendable after maturity.
-- **Native Rune + Anomaly UI**: `SettingsSection`/`SettingsRow`, `TextInput`, `Button`, `Callout` with the Anomaly OpenCode theme, in a clean single-column borderless window with no sidebar, no title bar, and a round X close button.
+- **Native Rune + Anomaly UI**: `SettingsSection`/`SettingsRow`, `TextInput`, `Button`, `Callout` with the Anomaly OpenCode theme, in a clean single-column window with no sidebar and the standard Rune desktop close button.
 - **Private key tools**: **Show key** reveals the 64-hex Ed25519 private key (seed), with copy support; **Generate** and **Import** replace it.
 - **HTTPS by default**: talks to the public node at `https://console.qzjvk.link` using rustls, with `http://` still supported for local/custom nodes.
 

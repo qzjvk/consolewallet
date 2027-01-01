@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use anomaly_rune_ui::{
     Button, ButtonTone, Callout, DensityProfile, Paint, SettingsRow, SettingsSection, Tone, page,
 };
-use rune::{App, AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, Waker, WindowOptions, col, el, icon, row};
+use rune::{AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, Waker, col};
 use rune_kit::TextInput;
 
 use wallet::WalletSnapshot;
@@ -301,33 +301,13 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
 
     let body = page(p, "wallet", [node.build(p), wallet.build(p), send_section.build(p), status]);
 
-    let close = row()
-        .key("close")
-        .role("button")
-        .label("Close")
-        .size(32.0, 32.0)
-        .center()
-        .radius(16.0)
-        .fill(p.k.c.border_muted)
-        .child(icon(p.k.glyph.close, 14.0).color(p.text()).a11y_hidden())
-        .on_press(|_: &mut WalletState, tx: &mut Tx| tx.close_window());
-    let topbar = row()
-        .key("topbar")
-        .w_full()
-        .h(44.0)
-        .px(16.0)
-        .gap(8.0)
-        .center_y()
-        .window_drag()
-        .child(el().key("drag-space").grow(1.0).h_full().window_drag())
-        .child(close);
-
     let content = col()
         .key("content")
         .w_full()
         .max_w(720.0)
         .self_center()
         .px(22.0)
+        .pt(18.0)
         .pb(28.0)
         .child(body);
     let scroll = col()
@@ -345,7 +325,6 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
         .w_full()
         .h_full()
         .fill(p.k.c.bg_deep)
-        .child(topbar)
         .child(scroll)
 }
 
@@ -358,8 +337,7 @@ fn spec() -> AppSpec<WalletState> {
 }
 
 fn main() {
-    let options = WindowOptions::default().borderless(true);
-    App::new(spec()).window_options(options).run();
+    rune::run(spec());
 }
 
 #[cfg(test)]
