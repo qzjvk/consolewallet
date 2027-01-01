@@ -290,8 +290,17 @@ fn view(s: &WalletState, cx: &mut Cx<WalletState>) -> El {
         .row(SettingsRow::new("address", "Address").description("Share to receive CONSOLE, or use with consoleminer -u to mine").control(address).build(p));
     let wallet = SettingsSection::new("wallet", "Private key")
         .row(SettingsRow::new("seed", "Private key")
-            .description(format!("64-hex Ed25519 key — saved at {}. Keep it secret and back it up.", s.wallet_path))
-            .control(seed).control(reveal).control(generate).control(import).build(p));
+            .description("64-hex Ed25519 key — stored locally in app config. Keep it secret and back it up.")
+            .control(seed).build(p))
+        .row(SettingsRow::new("reveal-row", "Visibility")
+            .description("Reveal or hide your private key on screen")
+            .control(reveal).build(p))
+        .row(SettingsRow::new("generate-row", "Generate")
+            .description("Create a new wallet and save it locally")
+            .control(generate).build(p))
+        .row(SettingsRow::new("import-row", "Import")
+            .description("Load a wallet from a 64-hex private key")
+            .control(import).build(p));
 
     let to = TextInput::new(&s.to)
         .large()
